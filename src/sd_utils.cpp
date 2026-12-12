@@ -2,12 +2,67 @@
 
 #include "capture_utils.h"
 
-static const int kSdClkPin = 39;
-static const int kSdCmdPin = 38;
-static const int kSdData0Pin = 40;
+namespace {
+
+constexpr int kSdClkPin = 39;
+constexpr int kSdCmdPin = 38;
+constexpr int kSdData0Pin = 40;
+constexpr uint32_t kManifestFlushEveryFrames = 5U;
+constexpr uint32_t kManifestFlushIntervalMs = 2000U;
+
+File gManifestFile;
+String gManifestPath = "";
+uint32_t gUnflushedManifestRows = 0U;
+uint32_t gLastManifestFlushMs = 0U;
+
+bool ensureManifestOpen(const char *manifestPath) {
+  if (gManifestFile && gManifestPath == manifestPath) {
+    return true;
+  }
+  closeManifestFile();
+  gManifestFile = SD_MMC.open(manifestPath, FILE_APPEND);
+  if (!gManifestFile) {
+    gManifestPath = "";
+    return false;
+  }
+  gManifestPath = manifestPath;
+  gUnflushedManifestRows = 0U;
+  gLastManifestFlushMs = millis();
+  return true;
+}
+
+}  // namespace
+
+void flushManifestFile() {
+  if (gManifestFile) {
+    gManifestFile.flush();
+    gUnflushedManifestRows = 0U;
+    gLastManifestFlushMs = millis();
+  }
+}
+
+void closeManifestFile() {
+  if (gManifestFile) {
+    if (gUnflushedManifestRows > 0U) {
+      gManifestFile.flush();
+    }
+    gManifestFile.close();
+  }
+  gManifestPath = "";
+  gUnflushedManifestRows = 0U;
+}
+
+void deinitSdCard() {
+  closeManifestFile();
+  SD_MMC.end();
+}
+
+bool isSdCardHealthy() {
+  return SD_MMC.cardType() != CARD_NONE && SD_MMC.totalBytes() > 0ULL;
+}
 
 bool initSdCard() {
-  SD_MMC.end();
+  deinitSdCard();
   if (!SD_MMC.setPins(kSdClkPin, kSdCmdPin, kSdData0Pin)) {
     Serial.println("SD_MMC pin configuration failed");
     return false;
@@ -18,8 +73,8 @@ bool initSdCard() {
   }
 
   uint8_t cardType = SD_MMC.cardType();
-  if (cardType == CARD_NONE) {
-    Serial.println("No SD_MMC card attached");
+  if (cardType == CARD_NONE || SD_MMC.totalBytes() == 0ULL) {
+    Serial.println("No usable SD_MMC card attached");
     SD_MMC.end();
     return false;
   }
@@ -43,7 +98,15 @@ bool ensureDir(const char *path) {
     return false;
   }
   if (SD_MMC.exists(path)) {
-    return true;
+    File existing = SD_MMC.open(path);
+    bool isDir = existing && existing.isDirectory();
+    if (existing) {
+      existing.close();
+    }
+    if (!isDir) {
+      Serial.printf("Path exists but is not a directory: %s\n", path);
+    }
+    return isDir;
   }
   bool created = SD_MMC.mkdir(path);
   if (!created) {
@@ -57,60 +120,80 @@ bool initManifestFile(const char *dirPath) {
     return false;
   }
   char manifestPath[112];
-  int n = snprintf(manifestPath, sizeof(manifestPath), "%s/manifest.csv", dirPath);
-  if (n <= 0 || static_cast<size_t>(n) >= sizeof(manifestPath)) {
+  if (!capture_utils::formatManifestPath(manifestPath, sizeof(manifestPath), dirPath)) {
     return false;
   }
-  if (SD_MMC.exists(manifestPath)) {
-    return true;
+
+  closeManifestFile();
+
+  if (!SD_MMC.exists(manifestPath)) {
+    File file = SD_MMC.open(manifestPath, FILE_WRITE);
+    if (!file) {
+      return false;
+    }
+    static constexpr char kHeader[] = "frame_index,filename,uptime_ms,bytes,width,height\n";
+    size_t written = file.write(reinterpret_cast<const uint8_t *>(kHeader), sizeof(kHeader) - 1U);
+    if (written == (sizeof(kHeader) - 1U)) {
+      file.flush();
+    }
+    file.close();
+    if (written != (sizeof(kHeader) - 1U)) {
+      SD_MMC.remove(manifestPath);
+      return false;
+    }
   }
-  File file = SD_MMC.open(manifestPath, FILE_WRITE);
-  if (!file) {
-    return false;
-  }
-  static const char kHeader[] = "frame_index,filename,uptime_ms,bytes,width,height\n";
-  size_t written = file.write(reinterpret_cast<const uint8_t *>(kHeader), sizeof(kHeader) - 1U);
-  file.close();
-  return written == (sizeof(kHeader) - 1U);
+
+  return ensureManifestOpen(manifestPath);
 }
 
 bool appendManifestRow(
     const char *dirPath,
     uint32_t frameIndex,
-    uint32_t uptimeMs,
+    uint64_t uptimeMs,
     size_t len,
     size_t width,
-    size_t height) {
+    size_t height,
+    uint32_t nowMs,
+    bool forceFlush) {
   if (dirPath == nullptr || dirPath[0] == '\0') {
     return false;
   }
   char manifestPath[112];
-  int n = snprintf(manifestPath, sizeof(manifestPath), "%s/manifest.csv", dirPath);
-  if (n <= 0 || static_cast<size_t>(n) >= sizeof(manifestPath)) {
+  if (!capture_utils::formatManifestPath(manifestPath, sizeof(manifestPath), dirPath)) {
     return false;
   }
-  File file = SD_MMC.open(manifestPath, FILE_APPEND);
-  if (!file) {
+  char filename[32];
+  if (!capture_utils::formatFrameFilename(filename, sizeof(filename), frameIndex)) {
     return false;
   }
-  char row[128];
-  int rowLen = snprintf(
-      row,
-      sizeof(row),
-      "%lu,frame_%06lu.jpg,%lu,%u,%u,%u\n",
-      static_cast<unsigned long>(frameIndex),
-      static_cast<unsigned long>(frameIndex),
-      static_cast<unsigned long>(uptimeMs),
-      static_cast<unsigned>(len),
-      static_cast<unsigned>(width),
-      static_cast<unsigned>(height));
-  if (rowLen <= 0 || static_cast<size_t>(rowLen) >= sizeof(row)) {
-    file.close();
+  char row[160];
+  size_t rowLen = 0U;
+  if (!capture_utils::formatManifestRow(
+          row, sizeof(row), frameIndex, filename, uptimeMs, len, width, height, &rowLen)) {
     return false;
   }
-  size_t written = file.write(reinterpret_cast<const uint8_t *>(row), static_cast<size_t>(rowLen));
-  file.close();
-  return written == static_cast<size_t>(rowLen);
+
+  if (!ensureManifestOpen(manifestPath)) {
+    return false;
+  }
+
+  size_t written = gManifestFile.write(reinterpret_cast<const uint8_t *>(row), rowLen);
+  if (written != rowLen) {
+    closeManifestFile();
+    return false;
+  }
+
+  ++gUnflushedManifestRows;
+  bool shouldFlush = forceFlush ||
+                     frameIndex == 0U ||
+                     gUnflushedManifestRows >= kManifestFlushEveryFrames ||
+                     capture_utils::isIntervalElapsed(nowMs, gLastManifestFlushMs, kManifestFlushIntervalMs);
+  if (shouldFlush) {
+    gManifestFile.flush();
+    gUnflushedManifestRows = 0U;
+    gLastManifestFlushMs = nowMs;
+  }
+  return true;
 }
 
 bool allocateNextRunDir(const char *baseDir, String &outRunDir) {
@@ -118,33 +201,45 @@ bool allocateNextRunDir(const char *baseDir, String &outRunDir) {
     return false;
   }
 
-  uint32_t maxIndex = 0;
   File root = SD_MMC.open(baseDir);
-  if (root && root.isDirectory()) {
-    File entry = root.openNextFile();
-    while (entry) {
-      if (entry.isDirectory()) {
-        uint32_t parsed = 0;
-        if (capture_utils::parseRunDirIndex(entry.name(), &parsed) && parsed > maxIndex) {
-          maxIndex = parsed;
-        }
-      }
-      entry.close();
-      entry = root.openNextFile();
+  if (!root || !root.isDirectory()) {
+    if (root) {
+      root.close();
     }
-    root.close();
-  } else if (root) {
-    root.close();
+    Serial.printf("Failed to open directory for scan: %s\n", baseDir);
+    return false;
   }
 
-  for (uint32_t offset = 1; offset <= 1024U; ++offset) {
-    uint32_t candidateIdx = maxIndex + offset;
+  uint32_t maxIndex = 0U;
+  File entry = root.openNextFile();
+  while (entry) {
+    if (entry.isDirectory()) {
+      uint32_t parsed = 0U;
+      if (capture_utils::parseRunDirIndex(entry.name(), &parsed) && parsed > maxIndex) {
+        maxIndex = parsed;
+      }
+    }
+    entry.close();
+    entry = root.openNextFile();
+  }
+  root.close();
+
+  for (uint32_t offset = 1U; offset <= 1024U; ++offset) {
+    uint32_t candidateIdx = 0U;
+    if (!capture_utils::computeNextRunIndex(maxIndex, offset, &candidateIdx)) {
+      Serial.println("Session directory index ceiling reached");
+      return false;
+    }
     char candidate[96];
     if (!capture_utils::formatRunDirPath(candidate, sizeof(candidate), baseDir, candidateIdx)) {
       return false;
     }
     if (!SD_MMC.exists(candidate) && SD_MMC.mkdir(candidate)) {
-      initManifestFile(candidate);
+      if (!initManifestFile(candidate)) {
+        Serial.printf("Failed to initialize manifest in %s\n", candidate);
+        SD_MMC.rmdir(candidate);
+        return false;
+      }
       outRunDir = candidate;
       return true;
     }
@@ -156,7 +251,7 @@ bool allocateNextRunDir(const char *baseDir, String &outRunDir) {
 uint64_t sdFreeBytes() {
   uint64_t total = SD_MMC.totalBytes();
   uint64_t used = SD_MMC.usedBytes();
-  return (total > used) ? (total - used) : 0;
+  return (total > used) ? (total - used) : 0ULL;
 }
 
 bool saveJpegFrame(const char *dirPath, uint32_t frameIndex, const uint8_t *data, size_t len, String &savedPath) {
@@ -178,6 +273,9 @@ bool saveJpegFrame(const char *dirPath, uint32_t frameIndex, const uint8_t *data
   }
 
   size_t written = file.write(data, len);
+  if (written == len) {
+    file.flush();
+  }
   file.close();
 
   if (written != len) {

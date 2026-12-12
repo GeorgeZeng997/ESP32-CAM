@@ -13,13 +13,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run C++17 capture utility tests
+      - name: Run C++17 capture utility tests (with ASan/UBSan)
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -O2 tests/test_capture_utils.cpp -o test_capture_utils
-          ./test_capture_utils
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined tests/test_capture_utils.cpp -o /tmp/test_capture_utils
+          /tmp/test_capture_utils
+          rm -f /tmp/test_capture_utils
 
-      - name: Run Python manifest & hygiene tests
-        run: python3 -m unittest discover -s tests -v
+      - name: Run Python MP4 exporter & hygiene tests
+        run: |
+          python3 -m py_compile tools/frames_to_mp4.py tests/test_frames_to_mp4.py
+          python3 -m unittest discover -s tests -v
 
   firmware-build:
     runs-on: ubuntu-latest

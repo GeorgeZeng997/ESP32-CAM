@@ -1,7 +1,9 @@
 #include <Arduino.h>
+#include <inttypes.h>
 #include "esp_camera.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 
 #define CAMERA_MODEL_ESP32S3_EYE
 #include "camera_pins.h"
@@ -14,23 +16,64 @@ constexpr const char *kBaseVideoDir = "/video";
 constexpr uint32_t kDefaultCaptureIntervalMs = 200U;            // ~5 fps
 constexpr uint64_t kMinimumFreeSpace = 2ULL * 1024ULL * 1024ULL; // Keep 2 MB reserve
 constexpr uint32_t kRecoveryRetryIntervalMs = 5000U;            // Retry failed hardware every 5 s
+constexpr uint32_t kMaxConsecutiveWriteErrors = 5U;
+constexpr uint32_t kMaxConsecutiveCameraErrors = 10U;
+constexpr size_t kMaxSerialBytesPerPoll = 128U;
+
+class CameraFrameGuard {
+ public:
+  explicit CameraFrameGuard(camera_fb_t *fb) : fb_(fb) {}
+  ~CameraFrameGuard() { release(); }
+
+  CameraFrameGuard(const CameraFrameGuard &) = delete;
+  CameraFrameGuard &operator=(const CameraFrameGuard &) = delete;
+
+  camera_fb_t *get() const { return fb_; }
+  explicit operator bool() const { return fb_ != nullptr; }
+
+  void release() {
+    if (fb_ != nullptr) {
+      esp_camera_fb_return(fb_);
+      fb_ = nullptr;
+    }
+  }
+
+ private:
+  camera_fb_t *fb_;
+};
 
 bool gSdReady = false;
 bool gCameraReady = false;
 bool gPaused = false;
 bool gSnapRequested = false;
+bool gResetCaptureTimer = false;
 
 uint32_t gCaptureIntervalMs = kDefaultCaptureIntervalMs;
 int gJpegQuality = 10;
-uint32_t gFrameId = 0;
-uint32_t gSavedFrames = 0;
-uint32_t gDroppedFrames = 0;
-uint32_t gConsecutiveWriteErrors = 0;
+uint32_t gFrameId = 0U;
+uint32_t gSavedFrames = 0U;
+uint32_t gDroppedFrames = 0U;
+uint32_t gManifestErrors = 0U;
+uint32_t gConsecutiveWriteErrors = 0U;
+uint32_t gConsecutiveCameraErrors = 0U;
 String gSessionDir = "";
 
-char gCmdBuf[64];
-size_t gCmdLen = 0;
-bool gCmdOverflow = false;
+capture_utils::SerialLineBuffer<64U> gSerialLineBuf;
+
+uint64_t monotonicUptimeMs() {
+  int64_t us = esp_timer_get_time();
+  return (us > 0) ? static_cast<uint64_t>(us / 1000LL) : 0ULL;
+}
+
+void markSdUnready(const char *reason) {
+  if (reason != nullptr) {
+    Serial.println(reason);
+  }
+  deinitSdCard();
+  gSdReady = false;
+  gSessionDir = "";
+  gConsecutiveWriteErrors = 0U;
+}
 
 bool initCamera(int jpegQuality) {
   camera_config_t config = {};
@@ -78,8 +121,9 @@ bool initCamera(int jpegQuality) {
   }
 
   gJpegQuality = config.jpeg_quality;
+  gConsecutiveCameraErrors = 0U;
   sensor_t *s = esp_camera_sensor_get();
-  if (s) {
+  if (s != nullptr) {
     s->set_vflip(s, 1);
     s->set_brightness(s, 1);
     s->set_saturation(s, 0);
@@ -91,19 +135,43 @@ bool initCamera(int jpegQuality) {
   return true;
 }
 
+bool reinitCamera() {
+  if (gCameraReady) {
+    esp_camera_deinit();
+    gCameraReady = false;
+  }
+  gCameraReady = initCamera(gJpegQuality);
+  return gCameraReady;
+}
+
 bool startNewSession() {
   if (!gSdReady) {
     return false;
   }
+  flushManifestFile();
   String allocated;
   if (!allocateNextRunDir(kBaseVideoDir, allocated)) {
     Serial.println("Failed to allocate session directory under /video");
     return false;
   }
   gSessionDir = allocated;
-  gFrameId = 0;
-  gConsecutiveWriteErrors = 0;
+  gFrameId = 0U;
+  gConsecutiveWriteErrors = 0U;
   Serial.printf("Recording session ready: %s\n", gSessionDir.c_str());
+  return true;
+}
+
+bool recoverSdAndSession() {
+  if (!initSdCard()) {
+    gSdReady = false;
+    gSessionDir = "";
+    return false;
+  }
+  gSdReady = true;
+  if (!startNewSession()) {
+    markSdUnready("SD mounted but session initialization failed; unmounting for retry");
+    return false;
+  }
   return true;
 }
 
@@ -113,8 +181,8 @@ void printStatusJson() {
   Serial.printf(
       "{\"sd_ready\":%s,\"camera_ready\":%s,\"paused\":%s,\"session_dir\":\"%s\","
       "\"next_frame_id\":%lu,\"frames_saved\":%lu,\"frames_dropped\":%lu,"
-      "\"interval_ms\":%lu,\"jpeg_quality\":%d,\"free_mb\":%llu,"
-      "\"free_heap\":%lu,\"free_psram\":%lu,\"uptime_ms\":%lu}\n",
+      "\"manifest_errors\":%lu,\"interval_ms\":%lu,\"jpeg_quality\":%d,\"free_mb\":%llu,"
+      "\"free_heap\":%lu,\"free_psram\":%lu,\"uptime_ms\":%" PRIu64 "}\n",
       gSdReady ? "true" : "false",
       gCameraReady ? "true" : "false",
       gPaused ? "true" : "false",
@@ -122,12 +190,13 @@ void printStatusJson() {
       static_cast<unsigned long>(gFrameId),
       static_cast<unsigned long>(gSavedFrames),
       static_cast<unsigned long>(gDroppedFrames),
+      static_cast<unsigned long>(gManifestErrors),
       static_cast<unsigned long>(gCaptureIntervalMs),
       gJpegQuality,
       freeBytes / (1024ULL * 1024ULL),
       static_cast<unsigned long>(ESP.getFreeHeap()),
       static_cast<unsigned long>(freePsram),
-      static_cast<unsigned long>(millis()));
+      monotonicUptimeMs());
 }
 
 void printHelp() {
@@ -153,10 +222,12 @@ void handleSerialLine(const char *line) {
       break;
     case capture_utils::SerialCmdType::kPause:
       gPaused = true;
+      flushManifestFile();
       Serial.println("Recording paused");
       break;
     case capture_utils::SerialCmdType::kResume:
       gPaused = false;
+      gResetCaptureTimer = true;
       Serial.println("Recording resumed");
       break;
     case capture_utils::SerialCmdType::kSnap:
@@ -170,7 +241,7 @@ void handleSerialLine(const char *line) {
     case capture_utils::SerialCmdType::kQuality: {
       gJpegQuality = static_cast<int>(cmd.value);
       sensor_t *s = gCameraReady ? esp_camera_sensor_get() : nullptr;
-      if (s) {
+      if (s != nullptr) {
         s->set_quality(s, gJpegQuality);
       }
       Serial.printf("JPEG quality updated to %d\n", gJpegQuality);
@@ -183,10 +254,8 @@ void handleSerialLine(const char *line) {
       break;
     case capture_utils::SerialCmdType::kReinit:
       Serial.println("Re-initializing storage and camera...");
-      gSdReady = initSdCard() && startNewSession();
-      if (!gCameraReady) {
-        gCameraReady = initCamera(gJpegQuality);
-      }
+      recoverSdAndSession();
+      reinitCamera();
       printStatusJson();
       break;
     case capture_utils::SerialCmdType::kHelp:
@@ -199,31 +268,41 @@ void handleSerialLine(const char *line) {
 }
 
 void pollSerialCli() {
-  while (Serial.available() > 0) {
-    char c = static_cast<char>(Serial.read());
-    if (c == '\r' || c == '\n') {
-      if (gCmdOverflow) {
-        gCmdOverflow = false;
-        gCmdLen = 0;
-        Serial.println("Command too long (discarded)");
-        continue;
-      }
-      if (gCmdLen > 0) {
-        gCmdBuf[gCmdLen] = '\0';
-        handleSerialLine(gCmdBuf);
-        gCmdLen = 0;
-      }
-    } else if (!gCmdOverflow) {
-      if (gCmdLen + 1U < sizeof(gCmdBuf)) {
-        gCmdBuf[gCmdLen++] = c;
-      } else {
-        gCmdOverflow = true;
-      }
+  size_t processed = 0U;
+  while (Serial.available() > 0 && processed < kMaxSerialBytesPerPoll) {
+    int raw = Serial.read();
+    if (raw < 0) {
+      break;
+    }
+    ++processed;
+    const char *line = nullptr;
+    capture_utils::SerialLineStatus status = gSerialLineBuf.pushByte(static_cast<char>(raw), &line);
+    if (status == capture_utils::SerialLineStatus::kLineReady && line != nullptr) {
+      handleSerialLine(line);
+    } else if (status == capture_utils::SerialLineStatus::kOverflow) {
+      Serial.println("Command too long (discarded)");
+    } else if (status == capture_utils::SerialLineStatus::kInvalidByte) {
+      Serial.println("Invalid control byte in command (discarded)");
     }
   }
 }
 
-void captureSingleFrame(uint32_t nowMs) {
+void captureSingleFrame(uint32_t nowMs, bool forceManifestFlush) {
+  if (!isSdCardHealthy()) {
+    ++gDroppedFrames;
+    markSdUnready("SD card detached or unreadable; marking SD unready for auto-recovery");
+    return;
+  }
+
+  if (gFrameId > capture_utils::kMaxFrameIndex) {
+    Serial.println("Session reached max frame index; rolling over to new session");
+    if (!startNewSession()) {
+      ++gDroppedFrames;
+      markSdUnready("Failed to roll over session; marking SD unready for auto-recovery");
+      return;
+    }
+  }
+
   uint64_t freeBytes = sdFreeBytes();
   if (!capture_utils::hasEnoughSpaceForFrame(freeBytes, 0U, kMinimumFreeSpace)) {
     ++gDroppedFrames;
@@ -231,42 +310,73 @@ void captureSingleFrame(uint32_t nowMs) {
     return;
   }
 
-  camera_fb_t *fb = esp_camera_fb_get();
+  CameraFrameGuard fb(esp_camera_fb_get());
   if (!fb) {
     ++gDroppedFrames;
+    ++gConsecutiveCameraErrors;
     Serial.println("Camera capture failed");
+    if (gConsecutiveCameraErrors >= kMaxConsecutiveCameraErrors) {
+      Serial.println("Multiple consecutive camera failures; de-initializing camera for auto-recovery");
+      esp_camera_deinit();
+      gCameraReady = false;
+      gConsecutiveCameraErrors = 0U;
+    }
+    return;
+  }
+  gConsecutiveCameraErrors = 0U;
+
+  if (!capture_utils::isValidJpegFrame(fb.get()->buf, fb.get()->len)) {
+    ++gDroppedFrames;
+    Serial.printf("Dropped malformed JPEG buffer (%u bytes)\n", static_cast<unsigned>(fb.get()->len));
     return;
   }
 
   freeBytes = sdFreeBytes();
-  if (!capture_utils::hasEnoughSpaceForFrame(freeBytes, fb->len, kMinimumFreeSpace)) {
+  if (!capture_utils::hasEnoughSpaceForFrame(freeBytes, fb.get()->len, kMinimumFreeSpace)) {
     ++gDroppedFrames;
     Serial.println("Not enough SD space for captured frame");
-    esp_camera_fb_return(fb);
     return;
   }
 
   String savedPath;
   uint32_t currentIndex = gFrameId;
-  bool ok = saveJpegFrame(gSessionDir.c_str(), currentIndex, fb->buf, fb->len, savedPath);
-  size_t frameLen = fb->len;
-  size_t frameWidth = fb->width;
-  size_t frameHeight = fb->height;
-  esp_camera_fb_return(fb);
+  size_t frameLen = fb.get()->len;
+  size_t frameWidth = fb.get()->width;
+  size_t frameHeight = fb.get()->height;
+  bool ok = saveJpegFrame(gSessionDir.c_str(), currentIndex, fb.get()->buf, frameLen, savedPath);
+  fb.release();
 
   if (ok) {
-    appendManifestRow(gSessionDir.c_str(), currentIndex, nowMs, frameLen, frameWidth, frameHeight);
     ++gFrameId;
     ++gSavedFrames;
-    gConsecutiveWriteErrors = 0;
-    Serial.printf("Saved %s (%u bytes)\n", savedPath.c_str(), static_cast<unsigned>(frameLen));
+    bool manifestOk = appendManifestRow(
+        gSessionDir.c_str(),
+        currentIndex,
+        monotonicUptimeMs(),
+        frameLen,
+        frameWidth,
+        frameHeight,
+        nowMs,
+        forceManifestFlush);
+    if (manifestOk) {
+      gConsecutiveWriteErrors = 0U;
+      Serial.printf("Saved %s (%u bytes)\n", savedPath.c_str(), static_cast<unsigned>(frameLen));
+    } else {
+      ++gManifestErrors;
+      ++gConsecutiveWriteErrors;
+      Serial.printf("Saved %s (%u bytes) but manifest append failed\n",
+                    savedPath.c_str(),
+                    static_cast<unsigned>(frameLen));
+      if (gConsecutiveWriteErrors >= kMaxConsecutiveWriteErrors) {
+        markSdUnready("Multiple consecutive SD/manifest write failures; marking SD unready for auto-recovery");
+      }
+    }
   } else {
     ++gDroppedFrames;
     ++gConsecutiveWriteErrors;
     Serial.println("Failed to write frame");
-    if (gConsecutiveWriteErrors >= 5U) {
-      Serial.println("Multiple consecutive SD write failures; marking SD unready for auto-recovery");
-      gSdReady = false;
+    if (gConsecutiveWriteErrors >= kMaxConsecutiveWriteErrors) {
+      markSdUnready("Multiple consecutive SD write failures; marking SD unready for auto-recovery");
     }
   }
 }
@@ -278,10 +388,7 @@ void setup() {
   delay(200);
   Serial.println("\nESP32-S3 camera to SD recorder (type HELP for serial commands)");
 
-  gSdReady = initSdCard();
-  if (gSdReady) {
-    gSdReady = startNewSession();
-  } else {
+  if (!recoverSdAndSession()) {
     Serial.println("SD init failed; will retry periodically in background");
   }
 
@@ -292,17 +399,18 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t lastCaptureMs = 0;
-  static uint32_t lastRecoveryMs = 0;
+  static uint32_t lastCaptureMs = 0U;
+  static uint32_t lastRecoveryMs = 0U;
+  static bool hasCapturedOnce = false;
 
   pollSerialCli();
 
   uint32_t now = millis();
   if (!gSdReady || !gCameraReady) {
-    if (now - lastRecoveryMs >= kRecoveryRetryIntervalMs) {
+    if (capture_utils::isIntervalElapsed(now, lastRecoveryMs, kRecoveryRetryIntervalMs)) {
       lastRecoveryMs = now;
-      if (!gSdReady && initSdCard()) {
-        gSdReady = startNewSession();
+      if (!gSdReady) {
+        recoverSdAndSession();
       }
       if (!gCameraReady) {
         gCameraReady = initCamera(gJpegQuality);
@@ -315,7 +423,8 @@ void loop() {
   if (gSnapRequested) {
     gSnapRequested = false;
     lastCaptureMs = now;
-    captureSingleFrame(now);
+    hasCapturedOnce = true;
+    captureSingleFrame(now, true);
     return;
   }
 
@@ -324,11 +433,17 @@ void loop() {
     return;
   }
 
-  if (now - lastCaptureMs < gCaptureIntervalMs) {
+  if (gResetCaptureTimer) {
+    gResetCaptureTimer = false;
+    hasCapturedOnce = false;
+  }
+
+  if (hasCapturedOnce && !capture_utils::isIntervalElapsed(now, lastCaptureMs, gCaptureIntervalMs)) {
     delay(2);
     return;
   }
   lastCaptureMs = now;
+  hasCapturedOnce = true;
 
-  captureSingleFrame(now);
+  captureSingleFrame(now, false);
 }
